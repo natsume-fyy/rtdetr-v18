@@ -13,7 +13,12 @@ from .conv import Conv
 
 
 class GSDContextAttention(nn.Module):
-    """Weight six contiguous contrast groups and channels within each group."""
+    """Weight contiguous context groups and channels within each group.
+
+    Equivalent to code.zip/model.py's SELayer for divisible channel widths.
+    Use six groups for pairwise contrasts, or three for SOEP's P3 concat
+    (SPDConv(P2), upsampled P4, backbone P3; 128 channels each).
+    """
 
     def __init__(self, channels, reduction=4, contexts=6):
         super().__init__()

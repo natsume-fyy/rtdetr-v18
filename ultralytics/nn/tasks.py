@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 from ultralytics.nn.modules import *
-from ultralytics.nn.modules.gsd_contrast import GSDContrastConv
+from ultralytics.nn.modules.gsd_contrast import GSDContrastConv, GSDContextAttention
 from ultralytics.nn.extra_modules import *
 from ultralytics.utils import DEFAULT_CFG_DICT, DEFAULT_CFG_KEYS, LOGGER, colorstr, emojis, yaml_load
 from ultralytics.utils.checks import check_requirements, check_suffix, check_yaml
@@ -906,7 +906,7 @@ def parse_model(d, ch, verbose=True, warehouse_manager=None):  # model_dict, inp
             #     args[2] = [max(round(k * depth), 1) for k in args[2]]
             m = m(*args)
             c2 = m.channel
-        elif m in {EMA, SpatialAttention, BiLevelRoutingAttention, BiLevelRoutingAttention_nchw,
+        elif m in {GSDContextAttention, EMA, SpatialAttention, BiLevelRoutingAttention, BiLevelRoutingAttention_nchw,
                    TripletAttention, CoordAtt, CBAM, BAMBlock, LSKBlock, SEAttention, CPCA, EfficientAttention, 
                    MPCA, deformable_LKA, EffectiveSEModule, LSKA, SegNext_Attention, DAttention, MLCA,
                    FocusedLinearAttention, TransNeXt_AggregatedAttention, HiLo, ChannelAttention_HSFPN, ELA_HSFPN, CA_HSFPN, CAA_HSFPN,
