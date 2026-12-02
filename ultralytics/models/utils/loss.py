@@ -76,7 +76,10 @@ class DETRLoss(nn.Module):
         self.device = None
         
         # for nwd loss
-        self.nwd_loss = False
+        self.nwd_loss = True
+        # Boxes are normalized: 0.02 corresponds to 12.8 pixels at 640 input size.
+        # This is a starting hyperparameter, expressed in normalized image units.
+        self.nwd_constant = 0.02
         # for gcd loss
         self.gcd_loss = False
         self.iou_ratio = 0.5 # total_iou_loss = self.iou_ratio * iou_loss + (1 - self.iou_ratio) * (nwd_loss or gcd_loss)
@@ -161,7 +164,16 @@ class DETRLoss(nn.Module):
             # loss[name_giou] = 1.0 - bbox_focaler_mpdiou(pred_bboxes, gt_bboxes, xywh=True, mpdiou_hw=2, d=0.0, u=0.95) # Focaler-MPDIoU
         
         if self.nwd_loss:
-            nwd = wasserstein_loss(pred_bboxes, gt_bboxes)
+            # Use the xyxy path: the helper's xywh path halves widths/heights
+            # before computing centers and therefore does not preserve box geometry.
+            # Evaluate distances in float32 for stable mixed-precision training.
+            pred_nwd, gt_nwd = pred_bboxes.float(), gt_bboxes.float()
+            pred_xyxy = torch.cat((pred_nwd[..., :2] - pred_nwd[..., 2:] / 2,
+                                   pred_nwd[..., :2] + pred_nwd[..., 2:] / 2), dim=-1)
+            gt_xyxy = torch.cat((gt_nwd[..., :2] - gt_nwd[..., 2:] / 2,
+                                 gt_nwd[..., :2] + gt_nwd[..., 2:] / 2), dim=-1)
+            nwd = wasserstein_loss(pred_xyxy, gt_xyxy, xywh=False,
+                                   constant=self.nwd_constant, eps=1e-12)
             loss[name_giou] = self.iou_ratio * (loss[name_giou].sum() / len(gt_bboxes)) + (1.0 - self.iou_ratio) * ((1.0 - nwd).sum() / len(gt_bboxes))
         elif self.gcd_loss:
             gcd = gcd_loss(pred_bboxes, gt_bboxes)
