@@ -860,6 +860,10 @@ def parse_model(d, ch, verbose=True, warehouse_manager=None):  # model_dict, inp
                 n = 1
         elif m is nn.BatchNorm2d:
             args = [ch[f]]
+        elif m is MDFC:
+            c1 = [ch[x] for x in f]
+            c2 = sum(c1)
+            args = [c1, *args]
         elif m in {Concat}:
             c2 = sum(ch[x] for x in f)
         elif m in (Detect, Segment, Pose):
