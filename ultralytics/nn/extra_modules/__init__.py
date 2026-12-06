@@ -55,3 +55,5 @@ from .WFAM import WFAM
 from .PolyMLP import PolyMLP
 from .SAA import SAA
 from .MSAM_TGRS import MSAM_TGRS
+
+from .GhostBottleneckV2 import GhostBottleneckV2
