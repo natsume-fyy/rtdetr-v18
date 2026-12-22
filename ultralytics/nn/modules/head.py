@@ -5,6 +5,7 @@ import math
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn.init import constant_, xavier_uniform_
 
 from ultralytics.utils.tal import TORCH_1_10, dist2bbox, make_anchors
@@ -262,7 +263,7 @@ class RTDETRDecoder(nn.Module):
         feats, shapes = self._get_encoder_input(x)
         return self._decode(feats, shapes, batch, self.num_queries)
 
-    def _decode(self, feats, shapes, batch, nq):
+    def _decode(self, feats, shapes, batch, nq, query_gain=None):
         from ultralytics.models.utils.ops import get_cdn_group
 
         # Prepare denoising training
@@ -277,7 +278,7 @@ class RTDETRDecoder(nn.Module):
                           self.training)
 
         embed, refer_bbox, enc_bboxes, enc_scores = \
-            self._get_decoder_input(feats, shapes, dn_embed, dn_bbox, nq)
+            self._get_decoder_input(feats, shapes, dn_embed, dn_bbox, nq, query_gain)
 
         # Decoder
         dec_bboxes, dec_scores = self.decoder(embed,
@@ -304,7 +305,7 @@ class RTDETRDecoder(nn.Module):
             grid_y, grid_x = torch.meshgrid(sy, sx, indexing='ij') if TORCH_1_10 else torch.meshgrid(sy, sx)
             grid_xy = torch.stack([grid_x, grid_y], -1)  # (h, w, 2)
 
-            valid_WH = torch.tensor([h, w], dtype=dtype, device=device)
+            valid_WH = torch.tensor([w, h], dtype=dtype, device=device)
             grid_xy = (grid_xy.unsqueeze(0) + 0.5) / valid_WH  # (1, h, w, 2)
             wh = torch.ones_like(grid_xy, dtype=dtype, device=device) * grid_size * (2.0 ** i)
             anchors.append(torch.cat([grid_xy, wh], -1).view(-1, h * w, 4))  # (1, h*w, 4)
@@ -333,7 +334,7 @@ class RTDETRDecoder(nn.Module):
         feats = torch.cat(feats, 1)
         return feats, shapes
 
-    def _get_decoder_input(self, feats, shapes, dn_embed=None, dn_bbox=None, nq=None):
+    def _get_decoder_input(self, feats, shapes, dn_embed=None, dn_bbox=None, nq=None, query_gain=None):
         """Generates and prepares the input required for the decoder from the provided features and shapes."""
         bs = len(feats)
         # Prepare input for decoder
@@ -343,7 +344,12 @@ class RTDETRDecoder(nn.Module):
         enc_outputs_scores = self.enc_score_head(features)  # (bs, h*w, nc)
 
         nq = self.num_queries if nq is None else nq
-        topk_ind = enc_outputs_scores.amax(-1).topk(nq, dim=1).indices
+        rank = enc_outputs_scores.detach().amax(-1)
+        if query_gain is not None:
+            # Only the selection order changes. Detection losses still receive the original logits.
+            rank = rank.float().sigmoid() * query_gain
+            rank = rank.masked_fill(~valid_mask.squeeze(-1), float('-inf'))
+        topk_ind = rank.topk(nq, dim=1).indices
         batch_ind = torch.arange(bs, device=feats.device)[:, None]
         top_k_features = features[batch_ind, topk_ind]
         top_k_anchors = anchors[0, topk_ind]
@@ -455,21 +461,38 @@ def d3q_batch_subset(batch, ids):
 class RTDETRDecoder_D3Q(RTDETRDecoder):
     """Group images by query count so padded queries never participate in attention or matching."""
 
-    def __init__(self, nc, ch, hd, nq, ndp, nh, ndl, max_queries=600, multiplier=3, **kwargs):
+    def __init__(self, nc, ch, hd, nq, ndp, nh, ndl, max_queries=600, multiplier=3, density_weight=0.0, **kwargs):
         super().__init__(nc, ch, hd, max_queries, ndp, nh, ndl, **kwargs)
         self.dynamic_query = DynamicQuery(hd, nq, max_queries, multiplier)
+        if not math.isfinite(density_weight) or density_weight < 0:
+            raise ValueError('density_weight must be finite and non-negative')
+        self.density_weight = density_weight
+
+    def _query_gain(self, density, shapes):
+        """Align local density with the flattened encoder tokens, preserving small peaks across scales."""
+        local = F.avg_pool2d(density.detach().float(), 3, stride=1, padding=1, count_include_pad=False)
+        local = local - local.amin((2, 3), keepdim=True)
+        response = local / local.amax((2, 3), keepdim=True).clamp_min(1e-6)
+        levels = [response.flatten(1)]
+        levels.extend(F.adaptive_max_pool2d(response, shape).flatten(1) for shape in shapes[1:])
+        return 1 + self.density_weight * torch.cat(levels, dim=1)
 
     def forward(self, x, batch=None):
         feats, shapes = self._get_encoder_input(x)
-        if self.export and not self.training:
+        guided = getattr(self, 'density_weight', 0.0) > 0  # Legacy checkpoints use classification only.
+        if self.export and not self.training and not guided:
             return self._decode(feats, shapes, None, min(self.num_queries, feats.size(1)))
         density, counts = self.dynamic_query(feats, shapes)
+        gain = self._query_gain(density, shapes) if guided else None
+        if self.export and not self.training:
+            return self._decode(feats, shapes, None, min(self.num_queries, feats.size(1)), gain)
         groups = {}
         for i, nq in enumerate(counts.tolist()):
             groups.setdefault(nq, []).append(i)
         raw = []
         for nq, ids in groups.items():
-            result = self._decode(feats[ids], shapes, d3q_batch_subset(batch, ids), nq)
+            result = self._decode(feats[ids], shapes, d3q_batch_subset(batch, ids), nq,
+                                  gain[ids] if gain is not None else None)
             if not self.training:
                 y, result = result
                 if not raw:
