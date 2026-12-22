@@ -104,6 +104,7 @@ class RTDETRValidator(DetectionValidator):
             pred = torch.cat([bbox, score[..., None], cls[..., None]], dim=-1)  # filter
             # Sort by confidence to correctly get internal metrics
             pred = pred[score.argsort(descending=True)]
+            pred = pred[pred[:, 4] > 0]  # discard zero-padded D3Q rows
             outputs[i] = pred  # [idx]
 
         return outputs

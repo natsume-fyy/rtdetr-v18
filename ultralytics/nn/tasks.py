@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 
 from ultralytics.nn.modules import *
+from ultralytics.nn.modules.head import d3q_batch_subset
 from ultralytics.nn.extra_modules import *
 from ultralytics.utils import DEFAULT_CFG_DICT, DEFAULT_CFG_KEYS, LOGGER, colorstr, emojis, yaml_load
 from ultralytics.utils.checks import check_requirements, check_suffix, check_yaml
@@ -478,22 +479,20 @@ class RTDETRDetectionModel(DetectionModel):
             'gt_groups': gt_groups}
 
         preds = self.predict(img, batch=targets) if preds is None else preds
-        dec_bboxes, dec_scores, enc_bboxes, enc_scores, dn_meta = preds if self.training else preds[1]
-        if dn_meta is None:
-            dn_bboxes, dn_scores = None, None
+        raw = preds if self.training else preds[1]
+        head = self.model[-1]
+        if isinstance(head, RTDETRDecoder_D3Q):
+            groups, density = raw
+            loss = {}
+            for ids, outputs in groups:
+                partial = self._decoder_loss(outputs, d3q_batch_subset(targets, ids))
+                for key, value in partial.items():
+                    loss[key] = loss.get(key, 0.) + value * (len(ids) / bs)
+            target = head.dynamic_query.targets(density, targets)
+            loss['loss_density'] = (density - target).square().sum() / max(len(targets['cls']), bs)
         else:
-            dn_bboxes, dec_bboxes = torch.split(dec_bboxes, dn_meta['dn_num_split'], dim=2)
-            dn_scores, dec_scores = torch.split(dec_scores, dn_meta['dn_num_split'], dim=2)
+            loss = self._decoder_loss(raw, targets)
 
-        dec_bboxes = torch.cat([enc_bboxes.unsqueeze(0), dec_bboxes])  # (7, bs, 300, 4)
-        dec_scores = torch.cat([enc_scores.unsqueeze(0), dec_scores])
-
-        loss = self.criterion((dec_bboxes, dec_scores),
-                              targets,
-                              dn_bboxes=dn_bboxes,
-                              dn_scores=dn_scores,
-                              dn_meta=dn_meta)
-        
         loss_moe = torch.tensor(0.0, device=img.device)
         # MoE auxiliary loss
         if hasattr(self, 'model'):
@@ -505,6 +504,24 @@ class RTDETRDetectionModel(DetectionModel):
         # NOTE: There are like 12 losses in RTDETR, backward with all losses but only show the main three losses.
         return sum(loss.values()), torch.as_tensor([loss[k].detach() for k in ['loss_giou', 'loss_class', 'loss_bbox']],
                                                    device=img.device)
+
+    def _decoder_loss(self, outputs, targets):
+        """Compute matching and denoising losses for one uniform query count."""
+        dec_bboxes, dec_scores, enc_bboxes, enc_scores, dn_meta = outputs
+        if dn_meta is None:
+            dn_bboxes, dn_scores = None, None
+        else:
+            dn_bboxes, dec_bboxes = torch.split(dec_bboxes, dn_meta['dn_num_split'], dim=2)
+            dn_scores, dec_scores = torch.split(dec_scores, dn_meta['dn_num_split'], dim=2)
+
+        dec_bboxes = torch.cat([enc_bboxes.unsqueeze(0), dec_bboxes])  # (7, bs, 300, 4)
+        dec_scores = torch.cat([enc_scores.unsqueeze(0), dec_scores])
+
+        return self.criterion((dec_bboxes, dec_scores),
+                              targets,
+                              dn_bboxes=dn_bboxes,
+                              dn_scores=dn_scores,
+                              dn_meta=dn_meta)
 
     def predict(self, x, profile=False, visualize=False, batch=None, augment=False):
         """
@@ -870,7 +887,7 @@ def parse_model(d, ch, verbose=True, warehouse_manager=None):  # model_dict, inp
             args[0] = d[args[0]]
             c1, c2 = [ch[x] for x in f], (sum([ch[x] for x in f]) if args[0] == 'concat' else ch[f[0]])
             args = [c1, args[0]]
-        elif m is RTDETRDecoder:  # special case, channels arg must be passed in index 1
+        elif m in (RTDETRDecoder, RTDETRDecoder_D3Q):  # special case, channels arg must be passed in index 1
             args.insert(1, [ch[x] for x in f])
         elif isinstance(m, str):
             t = m

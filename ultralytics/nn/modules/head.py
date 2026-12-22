@@ -14,7 +14,7 @@ from .conv import Conv
 from .transformer import MLP, DeformableTransformerDecoder, DeformableTransformerDecoderLayer
 from .utils import bias_init_with_prob, linear_init_
 
-__all__ = 'Detect', 'Segment', 'Pose', 'Classify', 'RTDETRDecoder'
+__all__ = 'Detect', 'Segment', 'Pose', 'Classify', 'RTDETRDecoder', 'RTDETRDecoder_D3Q'
 
 
 class Detect(nn.Module):
@@ -259,16 +259,17 @@ class RTDETRDecoder(nn.Module):
 
     def forward(self, x, batch=None):
         """Runs the forward pass of the module, returning bounding box and classification scores for the input."""
-        from ultralytics.models.utils.ops import get_cdn_group
-
-        # Input projection and embedding
         feats, shapes = self._get_encoder_input(x)
+        return self._decode(feats, shapes, batch, self.num_queries)
+
+    def _decode(self, feats, shapes, batch, nq):
+        from ultralytics.models.utils.ops import get_cdn_group
 
         # Prepare denoising training
         dn_embed, dn_bbox, attn_mask, dn_meta = \
             get_cdn_group(batch,
                           self.nc,
-                          self.num_queries,
+                          nq,
                           self.denoising_class_embed.weight,
                           self.num_denoising,
                           self.label_noise_ratio,
@@ -276,7 +277,7 @@ class RTDETRDecoder(nn.Module):
                           self.training)
 
         embed, refer_bbox, enc_bboxes, enc_scores = \
-            self._get_decoder_input(feats, shapes, dn_embed, dn_bbox)
+            self._get_decoder_input(feats, shapes, dn_embed, dn_bbox, nq)
 
         # Decoder
         dec_bboxes, dec_scores = self.decoder(embed,
@@ -332,7 +333,7 @@ class RTDETRDecoder(nn.Module):
         feats = torch.cat(feats, 1)
         return feats, shapes
 
-    def _get_decoder_input(self, feats, shapes, dn_embed=None, dn_bbox=None):
+    def _get_decoder_input(self, feats, shapes, dn_embed=None, dn_bbox=None, nq=None):
         """Generates and prepares the input required for the decoder from the provided features and shapes."""
         bs = len(feats)
         # Prepare input for decoder
@@ -341,16 +342,11 @@ class RTDETRDecoder(nn.Module):
 
         enc_outputs_scores = self.enc_score_head(features)  # (bs, h*w, nc)
 
-        # Query selection
-        # (bs, num_queries)
-        topk_ind = torch.topk(enc_outputs_scores.max(-1).values, self.num_queries, dim=1).indices.view(-1)
-        # (bs, num_queries)
-        batch_ind = torch.arange(end=bs, dtype=topk_ind.dtype).unsqueeze(-1).repeat(1, self.num_queries).view(-1)
-
-        # (bs, num_queries, 256)
-        top_k_features = features[batch_ind, topk_ind].view(bs, self.num_queries, -1)
-        # (bs, num_queries, 4)
-        top_k_anchors = anchors[:, topk_ind].view(bs, self.num_queries, -1)
+        nq = self.num_queries if nq is None else nq
+        topk_ind = enc_outputs_scores.amax(-1).topk(nq, dim=1).indices
+        batch_ind = torch.arange(bs, device=feats.device)[:, None]
+        top_k_features = features[batch_ind, topk_ind]
+        top_k_anchors = anchors[0, topk_ind]
 
         # Dynamic anchors + static content
         refer_bbox = self.enc_bbox_head(top_k_features) + top_k_anchors
@@ -358,9 +354,9 @@ class RTDETRDecoder(nn.Module):
         enc_bboxes = refer_bbox.sigmoid()
         if dn_bbox is not None:
             refer_bbox = torch.cat([dn_bbox, refer_bbox], 1)
-        enc_scores = enc_outputs_scores[batch_ind, topk_ind].view(bs, self.num_queries, -1)
+        enc_scores = enc_outputs_scores[batch_ind, topk_ind]
 
-        embeddings = self.tgt_embed.weight.unsqueeze(0).repeat(bs, 1, 1) if self.learnt_init_query else top_k_features
+        embeddings = self.tgt_embed.weight[:nq].unsqueeze(0).repeat(bs, 1, 1) if self.learnt_init_query else top_k_features
         if self.training:
             refer_bbox = refer_bbox.detach()
             if not self.learnt_init_query:
@@ -394,3 +390,90 @@ class RTDETRDecoder(nn.Module):
         xavier_uniform_(self.query_pos_head.layers[1].weight)
         for layer in self.input_proj:
             xavier_uniform_(layer[0].weight)
+
+
+class DynamicQuery(nn.Module):
+    """Density head adapted from XianHYe/mmdet3-D3Q, deformable_detr_head_d3q.py."""
+
+    def __init__(self, dim, minimum, maximum, multiplier):
+        super().__init__()
+        if not 0 < minimum <= maximum or multiplier <= 0:
+            raise ValueError('Invalid D3Q query limits or multiplier')
+        self.minimum, self.maximum, self.multiplier = minimum, maximum, multiplier
+        self.densitymap_head = nn.Sequential(nn.Conv2d(dim, dim, 3, padding=1), nn.ReLU(),
+                                             nn.Conv2d(dim, 1, 1))
+        constant_(self.densitymap_head[-1].bias, bias_init_with_prob(0.1))
+
+    def forward(self, feats, shapes):
+        h, w = shapes[0]
+        p3 = feats[:, :h * w].transpose(1, 2).reshape(feats.size(0), -1, h, w)
+        density = self.densitymap_head(p3).float().sigmoid()
+        counts = density.detach().sum((1, 2, 3)).round() * self.multiplier
+        return density, counts.clamp(self.minimum, self.maximum).long().clamp_max(feats.size(1))
+
+    @staticmethod
+    def targets(density, batch):
+        """Rasterize normalized xywh boxes with unit mass per object, including borders and overlaps."""
+        h, w = density.shape[-2:]
+        target = torch.zeros_like(density)
+        boxes = batch['bboxes'].float()
+        if not boxes.numel():
+            return target
+        cx, cy, bw, bh = (boxes * boxes.new_tensor([w, h, w, h])).unbind(1)
+        # CenterNet Gaussian radius for minimum IoU 0.3.
+        r = (torch.sqrt((0.3 * (bw + bh)).square() + 0.84 * bw * bh) - 0.3 * (bw + bh))
+        r = r.floor().clamp_min(1)
+        x = torch.arange(w, device=density.device)
+        y = torch.arange(h, device=density.device)
+        # Bound temporary storage on crowded images.
+        for ids in torch.arange(len(boxes), device=density.device).split(128):
+            radius = r[ids, None]
+            dx = x - cx[ids, None].floor().clamp(0, w - 1)
+            dy = y - cy[ids, None].floor().clamp(0, h - 1)
+            sigma = (2 * radius + 1) / 6
+            gx = torch.exp(-0.5 * (dx / sigma).square()) * (dx.abs() <= radius)
+            gy = torch.exp(-0.5 * (dy / sigma).square()) * (dy.abs() <= radius)
+            kernels = gy.unsqueeze(2) * gx.unsqueeze(1)
+            kernels /= kernels.sum((1, 2), keepdim=True)
+            target[:, 0].index_add_(0, batch['batch_idx'].view(-1)[ids].long(), kernels)
+        return target
+
+
+def d3q_batch_subset(batch, ids):
+    """Select a query group and remap image indices for denoising and matching."""
+    if batch is None:
+        return None
+    indices = batch['batch_idx'].view(-1).long()
+    remap = indices.new_full((len(batch['gt_groups']),), -1)
+    remap[ids] = torch.arange(len(ids), device=indices.device)
+    local = remap[indices]
+    keep = local >= 0
+    return dict(cls=batch['cls'][keep], bboxes=batch['bboxes'][keep], batch_idx=local[keep],
+                gt_groups=[batch['gt_groups'][i] for i in ids])
+
+
+class RTDETRDecoder_D3Q(RTDETRDecoder):
+    """Group images by query count so padded queries never participate in attention or matching."""
+
+    def __init__(self, nc, ch, hd, nq, ndp, nh, ndl, max_queries=600, multiplier=3, **kwargs):
+        super().__init__(nc, ch, hd, max_queries, ndp, nh, ndl, **kwargs)
+        self.dynamic_query = DynamicQuery(hd, nq, max_queries, multiplier)
+
+    def forward(self, x, batch=None):
+        feats, shapes = self._get_encoder_input(x)
+        if self.export and not self.training:
+            return self._decode(feats, shapes, None, min(self.num_queries, feats.size(1)))
+        density, counts = self.dynamic_query(feats, shapes)
+        groups = {}
+        for i, nq in enumerate(counts.tolist()):
+            groups.setdefault(nq, []).append(i)
+        raw = []
+        for nq, ids in groups.items():
+            result = self._decode(feats[ids], shapes, d3q_batch_subset(batch, ids), nq)
+            if not self.training:
+                y, result = result
+                if not raw:
+                    output = y.new_zeros((len(feats), max(groups), y.size(-1)))
+                output[ids, :nq] = y
+            raw.append((ids, result))
+        return (raw, density) if self.training else (output, (raw, density))
