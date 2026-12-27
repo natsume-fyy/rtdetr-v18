@@ -478,7 +478,8 @@ class RTDETRDetectionModel(DetectionModel):
             'gt_groups': gt_groups}
 
         preds = self.predict(img, batch=targets) if preds is None else preds
-        dec_bboxes, dec_scores, enc_bboxes, enc_scores, dn_meta = preds if self.training else preds[1]
+        outputs = preds if self.training else preds[1]
+        dec_bboxes, dec_scores, enc_bboxes, enc_scores, dn_meta = outputs[:5]
         if dn_meta is None:
             dn_bboxes, dn_scores = None, None
         else:
@@ -493,6 +494,8 @@ class RTDETRDetectionModel(DetectionModel):
                               dn_bboxes=dn_bboxes,
                               dn_scores=dn_scores,
                               dn_meta=dn_meta)
+        if self.training and isinstance(self.model[-1], RTDETRDecoder_CQ):
+            loss['loss_category'] = self.model[-1].tag_loss(outputs[5], targets)
         
         loss_moe = torch.tensor(0.0, device=img.device)
         # MoE auxiliary loss
@@ -870,7 +873,7 @@ def parse_model(d, ch, verbose=True, warehouse_manager=None):  # model_dict, inp
             args[0] = d[args[0]]
             c1, c2 = [ch[x] for x in f], (sum([ch[x] for x in f]) if args[0] == 'concat' else ch[f[0]])
             args = [c1, args[0]]
-        elif m is RTDETRDecoder:  # special case, channels arg must be passed in index 1
+        elif m in (RTDETRDecoder, RTDETRDecoder_CQ):  # channels go at index 1
             args.insert(1, [ch[x] for x in f])
         elif isinstance(m, str):
             t = m

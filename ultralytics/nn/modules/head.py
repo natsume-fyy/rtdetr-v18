@@ -14,7 +14,7 @@ from .conv import Conv
 from .transformer import MLP, DeformableTransformerDecoder, DeformableTransformerDecoderLayer
 from .utils import bias_init_with_prob, linear_init_
 
-__all__ = 'Detect', 'Segment', 'Pose', 'Classify', 'RTDETRDecoder'
+__all__ = 'Detect', 'Segment', 'Pose', 'Classify', 'RTDETRDecoder', 'RTDETRDecoder_CQ'
 
 
 class Detect(nn.Module):
@@ -275,8 +275,8 @@ class RTDETRDecoder(nn.Module):
                           self.box_noise_scale,
                           self.training)
 
-        embed, refer_bbox, enc_bboxes, enc_scores = \
-            self._get_decoder_input(feats, shapes, dn_embed, dn_bbox)
+        inputs = self._get_decoder_input(feats, shapes, dn_embed, dn_bbox)
+        embed, refer_bbox, enc_bboxes, enc_scores = inputs[:4]
 
         # Decoder
         dec_bboxes, dec_scores = self.decoder(embed,
@@ -289,7 +289,7 @@ class RTDETRDecoder(nn.Module):
                                               attn_mask=attn_mask)
         x = dec_bboxes, dec_scores, enc_bboxes, enc_scores, dn_meta
         if self.training:
-            return x
+            return x + inputs[4:]
         # (bs, 300, 4+nc)
         y = torch.cat((dec_bboxes.squeeze(0), dec_scores.squeeze(0).sigmoid()), -1)
         return y if self.export else (y, x)
@@ -332,6 +332,10 @@ class RTDETRDecoder(nn.Module):
         feats = torch.cat(feats, 1)
         return feats, shapes
 
+    def _query_scores(self, features, shapes, valid_mask):
+        scores = self.enc_score_head(features)
+        return scores, scores.amax(-1), ()
+
     def _get_decoder_input(self, feats, shapes, dn_embed=None, dn_bbox=None):
         """Generates and prepares the input required for the decoder from the provided features and shapes."""
         bs = len(feats)
@@ -339,13 +343,13 @@ class RTDETRDecoder(nn.Module):
         anchors, valid_mask = self._generate_anchors(shapes, dtype=feats.dtype, device=feats.device)
         features = self.enc_output(valid_mask * feats)  # bs, h*w, 256
 
-        enc_outputs_scores = self.enc_score_head(features)  # (bs, h*w, nc)
+        enc_outputs_scores, rank, auxiliary = self._query_scores(features, shapes, valid_mask)
 
         # Query selection
         # (bs, num_queries)
-        topk_ind = torch.topk(enc_outputs_scores.max(-1).values, self.num_queries, dim=1).indices.view(-1)
+        topk_ind = rank.topk(self.num_queries, dim=1).indices.reshape(-1)
         # (bs, num_queries)
-        batch_ind = torch.arange(end=bs, dtype=topk_ind.dtype).unsqueeze(-1).repeat(1, self.num_queries).view(-1)
+        batch_ind = torch.arange(bs, device=features.device).repeat_interleave(self.num_queries)
 
         # (bs, num_queries, 256)
         top_k_features = features[batch_ind, topk_ind].view(bs, self.num_queries, -1)
@@ -368,7 +372,7 @@ class RTDETRDecoder(nn.Module):
         if dn_embed is not None:
             embeddings = torch.cat([dn_embed, embeddings], 1)
 
-        return embeddings, refer_bbox, enc_bboxes, enc_scores
+        return (embeddings, refer_bbox, enc_bboxes, enc_scores) + auxiliary
 
     # TODO
     def _reset_parameters(self):
@@ -394,3 +398,59 @@ class RTDETRDecoder(nn.Module):
         xavier_uniform_(self.query_pos_head.layers[1].weight)
         for layer in self.input_proj:
             xavier_uniform_(layer[0].weight)
+
+
+class CategoryQuery(nn.Module):
+    """Compact adaptation of FireRedTeam/CQ-DINO's COCO learnable category queries."""
+
+    def __init__(self, nc, dim, heads, top_categories):
+        super().__init__()
+        if not isinstance(top_categories, int) or top_categories < 1:
+            raise ValueError('top_categories must be a positive integer')
+        self.k = min(nc, top_categories)
+        self.labels = nn.Embedding(nc, dim)
+        self.label_attn = nn.MultiheadAttention(dim, heads, batch_first=True)
+        self.label_norm = nn.LayerNorm(dim)
+        self.image_attn = nn.MultiheadAttention(dim, heads, batch_first=True)
+        self.image_norm = nn.LayerNorm(dim)
+        self.tag = nn.Linear(dim, 1)
+
+    def forward(self, features, shapes, valid_mask):
+        # Share label self-attention across the batch, then condition each label on P5.
+        labels = self.labels.weight.unsqueeze(0)
+        labels = self.label_norm(labels + self.label_attn(labels, labels, labels, need_weights=False)[0])
+        h, w = shapes[-1]
+        p5 = features[:, -h * w:]
+        padding = ~valid_mask[:, -h * w:, 0].expand(features.size(0), -1)
+        labels = labels.expand(features.size(0), -1, -1)
+        context = self.image_attn(labels, p5, p5, key_padding_mask=padding, need_weights=False)[0]
+        queries = self.image_norm(labels + context)
+        tags = self.tag(queries).squeeze(-1)
+        ids = tags.topk(self.k, dim=1).indices
+        selected = queries.gather(1, ids.unsqueeze(-1).expand(-1, -1, queries.size(-1)))
+        similarity = features @ selected.transpose(1, 2) / math.sqrt(features.size(-1))
+        return similarity, ids, tags
+
+
+class RTDETRDecoder_CQ(RTDETRDecoder):
+    """Rank proposals by image-conditioned categories while retaining all detector classes."""
+
+    def __init__(self, nc, ch, hd, nq, ndp, nh, ndl, top_categories=30, **kwargs):
+        super().__init__(nc, ch, hd, nq, ndp, nh, ndl, **kwargs)
+        self.category_query = CategoryQuery(nc, hd, nh, top_categories)
+
+    def _query_scores(self, features, shapes, valid_mask):
+        logits = self.enc_score_head(features)
+        similarity, ids, tags = self.category_query(features, shapes, valid_mask)
+        index = ids[:, None, :].expand(-1, features.size(1), -1)
+        selected = logits.gather(2, index) + similarity.to(logits.dtype)
+        # Preserve global label indices for matching and train the selected similarities.
+        scores = logits.scatter(2, index, selected)
+        rank = selected.amax(-1).masked_fill(~valid_mask.squeeze(-1), -torch.inf)
+        return scores, rank, (tags,) if self.training else ()
+
+    @staticmethod
+    def tag_loss(tags, targets):
+        present = torch.zeros_like(tags, dtype=torch.float32)
+        present[targets['batch_idx'].long().reshape(-1), targets['cls'].long().reshape(-1)] = 1.
+        return nn.functional.binary_cross_entropy_with_logits(tags.float(), present)
