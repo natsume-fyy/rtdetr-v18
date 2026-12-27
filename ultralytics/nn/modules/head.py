@@ -14,7 +14,7 @@ from .conv import Conv
 from .transformer import MLP, DeformableTransformerDecoder, DeformableTransformerDecoderLayer
 from .utils import bias_init_with_prob, linear_init_
 
-__all__ = 'Detect', 'Segment', 'Pose', 'Classify', 'RTDETRDecoder'
+__all__ = 'Detect', 'Segment', 'Pose', 'Classify', 'RTDETRDecoder', 'RTDETRDecoder_GPQ'
 
 
 class Detect(nn.Module):
@@ -263,20 +263,22 @@ class RTDETRDecoder(nn.Module):
 
         # Input projection and embedding
         feats, shapes = self._get_encoder_input(x)
+        embed, refer_bbox, enc_bboxes, enc_scores = self._get_decoder_input(feats, shapes)
 
         # Prepare denoising training
         dn_embed, dn_bbox, attn_mask, dn_meta = \
             get_cdn_group(batch,
                           self.nc,
-                          self.num_queries,
+                          embed.size(1),
                           self.denoising_class_embed.weight,
                           self.num_denoising,
                           self.label_noise_ratio,
                           self.box_noise_scale,
                           self.training)
 
-        embed, refer_bbox, enc_bboxes, enc_scores = \
-            self._get_decoder_input(feats, shapes, dn_embed, dn_bbox)
+        if dn_embed is not None:
+            embed = torch.cat((dn_embed, embed), 1)
+            refer_bbox = torch.cat((dn_bbox, refer_bbox), 1).detach()
 
         # Decoder
         dec_bboxes, dec_scores = self.decoder(embed,
@@ -290,7 +292,7 @@ class RTDETRDecoder(nn.Module):
         x = dec_bboxes, dec_scores, enc_bboxes, enc_scores, dn_meta
         if self.training:
             return x
-        # (bs, 300, 4+nc)
+        # (bs, selected queries, 4+nc)
         y = torch.cat((dec_bboxes.squeeze(0), dec_scores.squeeze(0).sigmoid()), -1)
         return y if self.export else (y, x)
 
@@ -332,7 +334,10 @@ class RTDETRDecoder(nn.Module):
         feats = torch.cat(feats, 1)
         return feats, shapes
 
-    def _get_decoder_input(self, feats, shapes, dn_embed=None, dn_bbox=None):
+    def _select_queries(self, rank, valid_mask):
+        return rank.topk(self.num_queries, dim=1).indices
+
+    def _get_decoder_input(self, feats, shapes):
         """Generates and prepares the input required for the decoder from the provided features and shapes."""
         bs = len(feats)
         # Prepare input for decoder
@@ -341,32 +346,22 @@ class RTDETRDecoder(nn.Module):
 
         enc_outputs_scores = self.enc_score_head(features)  # (bs, h*w, nc)
 
-        # Query selection
-        # (bs, num_queries)
-        topk_ind = torch.topk(enc_outputs_scores.max(-1).values, self.num_queries, dim=1).indices.view(-1)
-        # (bs, num_queries)
-        batch_ind = torch.arange(end=bs, dtype=topk_ind.dtype).unsqueeze(-1).repeat(1, self.num_queries).view(-1)
-
-        # (bs, num_queries, 256)
-        top_k_features = features[batch_ind, topk_ind].view(bs, self.num_queries, -1)
-        # (bs, num_queries, 4)
-        top_k_anchors = anchors[:, topk_ind].view(bs, self.num_queries, -1)
+        topk_ind = self._select_queries(enc_outputs_scores.detach().amax(-1), valid_mask)
+        batch_ind = torch.arange(bs, device=feats.device)[:, None]
+        top_k_features = features[batch_ind, topk_ind]
+        top_k_anchors = anchors[0, topk_ind]
 
         # Dynamic anchors + static content
         refer_bbox = self.enc_bbox_head(top_k_features) + top_k_anchors
 
         enc_bboxes = refer_bbox.sigmoid()
-        if dn_bbox is not None:
-            refer_bbox = torch.cat([dn_bbox, refer_bbox], 1)
-        enc_scores = enc_outputs_scores[batch_ind, topk_ind].view(bs, self.num_queries, -1)
+        enc_scores = enc_outputs_scores[batch_ind, topk_ind]
 
         embeddings = self.tgt_embed.weight.unsqueeze(0).repeat(bs, 1, 1) if self.learnt_init_query else top_k_features
         if self.training:
             refer_bbox = refer_bbox.detach()
             if not self.learnt_init_query:
                 embeddings = embeddings.detach()
-        if dn_embed is not None:
-            embeddings = torch.cat([dn_embed, embeddings], 1)
 
         return embeddings, refer_bbox, enc_bboxes, enc_scores
 
@@ -394,3 +389,58 @@ class RTDETRDecoder(nn.Module):
         xavier_uniform_(self.query_pos_head.layers[1].weight)
         for layer in self.input_proj:
             xavier_uniform_(layer[0].weight)
+
+
+class RTDETRDecoder_GPQ(RTDETRDecoder):
+    """Adapt iseri27/Gpq PETR pruning to encoder confidence ranks instead of fixed 3D queries."""
+
+    def __init__(self, nc, ch, hd, nq, ndp, nh, ndl, target=300, prune_epochs=6):
+        if not 0 < target <= nq or prune_epochs < 1:
+            raise ValueError('GPQ requires 0 < target <= nq and positive prune_epochs')
+        super().__init__(nc, ch, hd, nq, ndp, nh, ndl)
+        self.target = target
+        self.prune_epochs = prune_epochs
+        self.register_buffer('active_ranks', torch.ones(nq, dtype=torch.bool))
+        self.register_buffer('prune_step', torch.zeros((), dtype=torch.long))
+        self.register_buffer('score_sum', torch.zeros(nq))
+        self.batch_scores = None
+
+    def _select_queries(self, rank, valid_mask):
+        valid = valid_mask[0, :, 0].nonzero().flatten()
+        candidates = rank[:, valid].topk(min(self.num_queries, valid.numel()), dim=1).indices
+        slots = self.active_ranks.nonzero().flatten()[:candidates.size(1)]
+        # Compress gaps on small inputs without duplicating proposals.
+        if candidates.size(1) < self.num_queries:
+            last = torch.arange(slots.numel(), device=rank.device) + candidates.size(1) - slots.numel()
+            slots = torch.minimum(slots, last)
+        return valid[candidates.index_select(1, slots)]
+
+    def forward(self, x, batch=None):
+        result = super().forward(x, batch)
+        if self.training and batch is not None and self.active_ranks.sum().item() > self.target:
+            # Only score matching queries, excluding the denoising prefix.
+            nq = result[2].size(1)
+            scores = result[1][-1, :, -nq:].detach().float().amax(-1).mean(0)
+            self.batch_scores = scores.new_zeros(self.num_queries)
+            self.batch_scores[self.active_ranks.nonzero().flatten()[:nq]] = scores
+        return result
+
+    @torch.no_grad()
+    def prune_after_batch(self, batches_per_epoch):
+        """Drop the lowest mean final-layer logits at scheduled pruning events."""
+        if self.batch_scores is None:
+            return
+        scores, self.batch_scores = self.batch_scores, None
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(scores)
+            scores.div_(torch.distributed.get_world_size())
+        self.score_sum.add_(scores)
+        self.prune_step.add_(1)
+        steps = self.prune_epochs * batches_per_epoch
+        removed = (self.num_queries - self.target) * min(self.prune_step.item(), steps) // steps
+        slots = self.active_ranks.nonzero().flatten()
+        drop = slots.numel() - (self.num_queries - removed)
+        if drop > 0:
+            weakest = self.score_sum[slots].topk(drop, largest=False).indices
+            self.active_ranks[slots[weakest]] = False
+            self.score_sum.zero_()

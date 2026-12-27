@@ -6,9 +6,22 @@ import torch
 
 from ultralytics.models.yolo.detect import DetectionTrainer
 from ultralytics.nn.tasks import RTDETRDetectionModel
+from ultralytics.nn.modules.head import RTDETRDecoder_GPQ
+from ultralytics.utils.torch_utils import de_parallel
 from ultralytics.utils import RANK, colorstr
 
 from .val import RTDETRDataset, RTDETRValidator
+
+
+def _prune_queries(trainer):
+    """Synchronize pruning decisions with EMA for validation and checkpointing."""
+    head = de_parallel(trainer.model).model[-1]
+    if isinstance(head, RTDETRDecoder_GPQ):
+        head.prune_after_batch(len(trainer.train_loader))
+        if trainer.ema is not None:
+            ema_head = trainer.ema.ema.model[-1]
+            for name in ('active_ranks', 'prune_step', 'score_sum'):
+                getattr(ema_head, name).copy_(getattr(head, name))
 
 
 class RTDETRTrainer(DetectionTrainer):
@@ -30,6 +43,10 @@ class RTDETRTrainer(DetectionTrainer):
         trainer.train()
         ```
     """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.add_callback('on_train_batch_end', _prune_queries)
 
     def get_model(self, cfg=None, weights=None, verbose=True):
         """
