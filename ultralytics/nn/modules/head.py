@@ -14,7 +14,7 @@ from .conv import Conv
 from .transformer import MLP, DeformableTransformerDecoder, DeformableTransformerDecoderLayer
 from .utils import bias_init_with_prob, linear_init_
 
-__all__ = 'Detect', 'Segment', 'Pose', 'Classify', 'RTDETRDecoder', 'RTDETRDecoder_GPQ'
+__all__ = 'Detect', 'Segment', 'Pose', 'Classify', 'RTDETRDecoder', 'RTDETRDecoder_GPQ', 'RTDETRDecoder_DRGPQ'
 
 
 class Detect(nn.Module):
@@ -444,3 +444,60 @@ class RTDETRDecoder_GPQ(RTDETRDecoder):
             weakest = self.score_sum[slots].topk(drop, largest=False).indices
             self.active_ranks[slots[weakest]] = False
             self.score_sum.zero_()
+
+
+class RTDETRDecoder_DRGPQ(RTDETRDecoder):
+    """Gradually reduce the query budget and softly penalize spatially redundant proposals."""
+
+    def __init__(self, nc, ch, hd, nq, ndp, nh, ndl, target=300, prune_epochs=15, warmup_epochs=5,
+                 beta=0.3, delta=0.7):
+        if not 0 < target <= nq or prune_epochs < 1 or warmup_epochs < 0:
+            raise ValueError('DR-GPQ requires 0 < target <= nq, prune_epochs >= 1 and warmup_epochs >= 0')
+        if not 0 <= beta <= 1 or not 0 <= delta <= 1:
+            raise ValueError('DR-GPQ requires beta and delta in [0, 1]')
+        super().__init__(nc, ch, hd, nq, ndp, nh, ndl)
+        self.target, self.prune_epochs, self.warmup_epochs = target, prune_epochs, warmup_epochs
+        self.beta, self.delta = beta, delta
+        self.current_queries = nq
+
+    def set_epoch(self, epoch):
+        """Compute the training budget from the zero-based epoch, including after resume."""
+        progress = min(1.0, max(0.0, (epoch + 1 - self.warmup_epochs) / self.prune_epochs))
+        remaining = (1 + math.cos(math.pi * progress)) / 2
+        self.current_queries = self.target + round((self.num_queries - self.target) * remaining)
+
+    def _select_queries(self, rank, valid_mask):
+        valid = valid_mask[0, :, 0].nonzero().flatten()
+        indices = rank[:, valid].topk(min(self.num_queries, valid.numel()), dim=1, sorted=True).indices
+        return valid[indices]
+
+    @torch.no_grad()
+    def _spatial_scores(self, boxes, logits):
+        """Score sorted xywh proposals against strictly higher-scoring boxes in the same image."""
+        rank = logits.float().amax(-1)
+        center, wh = boxes.float().chunk(2, -1)
+        lo, hi = center - wh * 0.5, center + wh * 0.5
+        area = wh.prod(-1)
+        penalties = []
+        # Limit pairwise intermediates to 128 rows. Higher scores occur only in the sorted prefix.
+        for start in range(0, boxes.size(1), 128):
+            end = start + 128
+            left = torch.maximum(lo[:, start:end, None], lo[:, None, :end])
+            right = torch.minimum(hi[:, start:end, None], hi[:, None, :end])
+            inter = (right - left).clamp_min_(0).prod(-1)
+            union = area[:, start:end, None] + area[:, None, :end] - inter
+            iou = inter / union.clamp_min_(1e-12)
+            higher = rank[:, None, :end] > rank[:, start:end, None]
+            penalties.append(iou.masked_fill_(~higher, 0).amax(-1))
+        redundancy = torch.cat(penalties, dim=1)
+        return rank.sigmoid() * (1 - self.beta * (redundancy - self.delta).clamp_min(0))
+
+    def _get_decoder_input(self, feats, shapes):
+        candidates = super()._get_decoder_input(feats, shapes)
+        _, _, boxes, logits = candidates
+        budget = self.current_queries if self.training else self.target
+        if boxes.size(1) <= budget or self.beta == 0 or self.delta == 1:
+            return tuple(t[:, :budget] for t in candidates)
+        indices = self._spatial_scores(boxes, logits).topk(budget, dim=1).indices
+        batch = torch.arange(boxes.size(0), device=boxes.device)[:, None]
+        return tuple(t[batch, indices] for t in candidates)

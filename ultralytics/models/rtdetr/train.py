@@ -6,11 +6,17 @@ import torch
 
 from ultralytics.models.yolo.detect import DetectionTrainer
 from ultralytics.nn.tasks import RTDETRDetectionModel
-from ultralytics.nn.modules.head import RTDETRDecoder_GPQ
+from ultralytics.nn.modules.head import RTDETRDecoder_GPQ, RTDETRDecoder_DRGPQ
 from ultralytics.utils.torch_utils import de_parallel
 from ultralytics.utils import RANK, colorstr
 
 from .val import RTDETRDataset, RTDETRValidator
+
+
+def _set_spatial_budget(trainer):
+    head = de_parallel(trainer.model).model[-1]
+    if isinstance(head, RTDETRDecoder_DRGPQ):
+        head.set_epoch(trainer.epoch)
 
 
 def _prune_queries(trainer):
@@ -46,6 +52,7 @@ class RTDETRTrainer(DetectionTrainer):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.add_callback('on_train_epoch_start', _set_spatial_budget)
         self.add_callback('on_train_batch_end', _prune_queries)
 
     def get_model(self, cfg=None, weights=None, verbose=True):

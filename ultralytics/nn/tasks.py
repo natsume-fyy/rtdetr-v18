@@ -11,6 +11,7 @@ import torch.nn as nn
 
 from ultralytics.nn.modules import *
 from ultralytics.nn.extra_modules import *
+from ultralytics.nn.extra_modules.l2vit_aifi import AIFI_L2ViT
 from ultralytics.utils import DEFAULT_CFG_DICT, DEFAULT_CFG_KEYS, LOGGER, colorstr, emojis, yaml_load
 from ultralytics.utils.checks import check_requirements, check_suffix, check_yaml
 from ultralytics.utils.loss import v8ClassificationLoss, v8DetectionLoss, v8PoseLoss, v8SegmentationLoss
@@ -870,7 +871,7 @@ def parse_model(d, ch, verbose=True, warehouse_manager=None):  # model_dict, inp
             args[0] = d[args[0]]
             c1, c2 = [ch[x] for x in f], (sum([ch[x] for x in f]) if args[0] == 'concat' else ch[f[0]])
             args = [c1, args[0]]
-        elif m in (RTDETRDecoder, RTDETRDecoder_GPQ):  # channels go at index 1
+        elif m in (RTDETRDecoder, RTDETRDecoder_GPQ, RTDETRDecoder_DRGPQ):  # channels go at index 1
             args.insert(1, [ch[x] for x in f])
         elif isinstance(m, str):
             t = m
