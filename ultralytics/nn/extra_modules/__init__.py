@@ -1,4 +1,6 @@
 from .transformer import *
+from .l2vit_aifi import AIFI_L2ViT
+from .ogf import OGF
 from .block import *
 from .attention import *
 from .dynamic_snake_conv import *

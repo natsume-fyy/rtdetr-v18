@@ -860,6 +860,10 @@ def parse_model(d, ch, verbose=True, warehouse_manager=None):  # model_dict, inp
                 n = 1
         elif m is nn.BatchNorm2d:
             args = [ch[f]]
+        elif m is OGF:
+            channels = [ch[i] for i in f]
+            c2 = sum(channels)
+            args = [channels]
         elif m in {Concat}:
             c2 = sum(ch[x] for x in f)
         elif m in (Detect, Segment, Pose):
